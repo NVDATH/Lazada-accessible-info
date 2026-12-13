@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Lazada accessible info
 // @namespace    http://tampermonkey.net
-// @version      4.0
-// @description  ช่วยอ่านข้อมูลสินค้าและรีวิว Lazada สำหรับผู้ใช้โปรแกรมอ่านหน้าจอ: สแกนตัวเลือกสินค้า ราคา รีวิว แล้วคัดลอกเป็นรายงาน (ผลสแกนแสดงเมื่อมีข้อมูลจริง ส่วนท้ายหน้าเว็บของ Lazada ซ่อนเป็นค่าปริยาย ติ๊กแสดงได้)
+// @version      4.2
+// @description  ช่วยอ่านข้อมูลสินค้าและรีวิว Lazada สำหรับผู้ใช้โปรแกรมอ่านหน้าจอ: สแกนตัวเลือกสินค้า ราคา รูปภาพสินค้า รีวิว (รวมรูป/คลิปในรีวิว) แล้วคัดลอกเป็นรายงาน (ผลสแกนแสดงเมื่อมีข้อมูลจริง ส่วนท้ายหน้าเว็บของ Lazada ซ่อนเป็นค่าปริยาย ติ๊กแสดงได้)
 // @match        *://www.lazada.co.th/products/*
 // @updateURL    https://raw.githubusercontent.com/NVDATH/lazada-accessible-info/main/lazada-accessible-info.user.js
 // @downloadURL  https://raw.githubusercontent.com/NVDATH/lazada-accessible-info/main/lazada-accessible-info.user.js
@@ -23,17 +23,25 @@
         deliveryInfo: [],
         warrantyInfo: [],
         skus: [],
+        gallery: [],
+        galleryVideo: { has: false, urls: [] },
+        descImages: [],
         description: '',
         reviews: new Map()
     };
 
     let scanState = {
         skusDone: false,
+        imagesDone: false,
         reviewsDone: false
     };
 
     let isScanning = false;
     let stopRequested = false;
+    let scanNotice = '';
+    const reviewDebugSamples = { image: '', video: '', extra: '' };
+    const STUCK_RETRY_STEPS = 100;
+    const STUCK_STEP_MS = 3000;
 
     function injectStyles() {
         if (document.getElementById('a11y-v3-style')) return;
@@ -100,6 +108,8 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
     function updateSectionVisibility() {
         const skuBlock = document.getElementById('a11y-sku-block');
         const revBlock = document.getElementById('a11y-review-block');
+        const imgBlock = document.getElementById('a11y-image-block');
+        if (imgBlock) imgBlock.hidden = (productData.gallery.length + productData.descImages.length === 0) && !productData.galleryVideo.has;
         if (skuBlock) skuBlock.hidden = productData.skus.length === 0;
         if (revBlock) revBlock.hidden = productData.reviews.size === 0;
     }
@@ -154,7 +164,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         const heading = document.createElement('h2');
         heading.id = 'a11y-v3-heading';
         heading.tabIndex = -1;
-        heading.textContent = 'เครื่องมือช่วยอ่านข้อมูลสินค้าและรีวิวทั้งหมด (Lazada accessible info v4.0)';
+        heading.textContent = 'เครื่องมือช่วยอ่านข้อมูลสินค้าและรีวิวทั้งหมด (Lazada accessible info v4.2)';
 
         const intro = document.createElement('p');
         intro.className = 'a11y-intro';
@@ -211,6 +221,21 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         skuList.id = 'a11y-sku-list';
         skuBlock.append(skuHeading, skuList);
 
+        // 4.5 ส่วนแสดงรูปภาพสินค้า (แกลเลอรี + รายละเอียด) ซ่อนจนกว่าจะสแกนได้
+        const imageBlock = document.createElement('section');
+        imageBlock.id = 'a11y-image-block';
+        imageBlock.className = 'a11y-block';
+        imageBlock.setAttribute('aria-labelledby', 'a11y-image-heading');
+        imageBlock.hidden = true;
+
+        const imageHeading = document.createElement('h3');
+        imageHeading.id = 'a11y-image-heading';
+        imageHeading.textContent = 'รูปภาพสินค้า';
+
+        const imageContent = document.createElement('div');
+        imageContent.id = 'a11y-image-content';
+        imageBlock.append(imageHeading, imageContent);
+
         // 5. ส่วนแสดงและกรองรีวิว (ซ่อนจนกว่าจะสแกนและติ๊กแสดง)
         const reviewBlock = document.createElement('section');
         reviewBlock.id = 'a11y-review-block';
@@ -257,12 +282,13 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         skuSelect.appendChild(defaultSkuOpt);
         skuSelect.addEventListener('change', renderReviews);
 
-        const hideEmpty = makeCheckbox('a11y-hide-empty', 'ซ่อนรีวิวที่ไม่มีข้อความ', renderReviews);
+        const hideEmpty = makeCheckbox('a11y-hide-empty', 'ซ่อนรีวิวที่ไม่มีทั้งข้อความและรูป/คลิป', renderReviews);
+        const mediaOnly = makeCheckbox('a11y-media-only', 'เฉพาะรีวิวที่มีรูปหรือคลิป', renderReviews);
         hideEmpty.cb.checked = true;
 
         const copyReviewsBtn = makeButton('a11y-copy-filtered-btn', 'Copy Filtered Reviews', copyFilteredReviewsOnly, 'a11y-small');
 
-        reviewFilters.append(starLabel, starSelect, skuLabel, skuSelect, hideEmpty.label, copyReviewsBtn);
+        reviewFilters.append(starLabel, starSelect, skuLabel, skuSelect, hideEmpty.label, mediaOnly.label, copyReviewsBtn);
 
         const reviewList = document.createElement('ul');
         reviewList.id = 'a11y-review-list';
@@ -272,6 +298,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         section.append(
             heading, showFooter.label, intro, scanGroup, copyGroup, status,
             skuBlock,
+            imageBlock,
             reviewBlock
         );
         document.body.appendChild(section);
@@ -298,7 +325,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         if (!src) return '';
         let clean = src.split('?')[0].trim();
         if (clean.startsWith('//')) clean = 'https:' + clean;
-        clean = clean.replace(/_\d+x\d+q\d+\.(jpg|jpeg|png|webp)(_\.webp)?$/i, '');
+        clean = clean.replace(/_\d*x\d*q\d+\.(jpg|jpeg|png|webp)(_\.webp)?$/i, '');
         clean = clean.replace(/_\d+x\d+\.(jpg|jpeg|png|webp)(_\.webp)?$/i, '');
         clean = clean.replace(/_\.webp$/i, '');
         return clean;
@@ -453,8 +480,183 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         return { price, stockStatus };
     }
 
+    function getImgSrc(img) {
+        const attrs = ['src', 'data-src', 'data-ks-lazyload', 'data-lazy-src', 'data-original'];
+        for (const a of attrs) {
+            let v = (img.getAttribute(a) || '').trim();
+            if (!v || v.startsWith('data:')) continue;
+            if (v.startsWith('//')) v = 'https:' + v;
+            return v;
+        }
+        return '';
+    }
+
+    function getBgImageUrl(el) {
+        if (!el) return '';
+        const bg = (el.style && el.style.backgroundImage) || el.getAttribute('style') || '';
+        const m = bg.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
+        if (!m) return '';
+        let v = m[1].trim();
+        if (v.startsWith('//')) v = 'https:' + v;
+        return v;
+    }
+
+    function isProductImageUrl(url, minSize) {
+        if (!/^https?:\/\//i.test(url)) return false;
+        if (!/(lazcdn|alicdn|aliexpress-media)\.com/i.test(url)) return false;
+        const m = url.match(/-(\d+)-(\d+)\.(?:png|jpe?g|webp|gif)/i);
+        if (m && (parseInt(m[1], 10) < minSize || parseInt(m[2], 10) < minSize)) return false;
+        return true;
+    }
+
+    function wait(ms) {
+        return new Promise(r => setTimeout(r, ms));
+    }
+
+    function humanDelay(minMs, maxMs) {
+        return wait(minMs + Math.random() * (maxMs - minMs));
+    }
+
+    function compactHTML(el, limit) {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('svg').forEach(sv => sv.replaceWith('[svg]'));
+        return clone.outerHTML.slice(0, limit);
+    }
+
+    function findGalleryRoot() {
+        const direct = document.querySelector('#module_item_gallery_1, .item-gallery-v2, .item-gallery');
+        if (direct) return direct;
+        const preview = document.querySelector('.gallery-preview-panel-v2, .gallery-preview-panel');
+        if (!preview) return null;
+        let node = preview;
+        for (let i = 0; i < 4; i++) {
+            const parent = node.parentElement;
+            if (!parent || parent === document.body) break;
+            if (parent.querySelector('#module_product_title_1, #module_sku-select')) break;
+            node = parent;
+        }
+        return node;
+    }
+
+    async function scanProductImages() {
+        updateStatus('กำลังสแกนรูปแกลเลอรีสินค้า...');
+        productData.gallery = [];
+        productData.galleryVideo = { has: false, urls: [] };
+        productData.descImages = [];
+
+        window.scrollTo(0, 0);
+        await wait(300);
+
+        const root = findGalleryRoot();
+        if (root) {
+            const seen = new Set();
+            // ใช้รูปย่อในแถบแกลเลอรีเป็นหลัก (ตรงกับลำดับบนหน้า) ถ้าไม่เจอค่อยใช้ทุกรูปในแกลเลอรี
+            let galleryImgs = root.querySelectorAll('[class*="thumbnail" i] img');
+            if (galleryImgs.length === 0) galleryImgs = root.querySelectorAll('img');
+            galleryImgs.forEach(img => {
+                const raw = getImgSrc(img);
+                if (!raw || !isProductImageUrl(raw, 100)) return;
+                const clean = normalizeImageUrl(raw);
+                if (seen.has(clean)) return;
+                seen.add(clean);
+                productData.gallery.push({ index: productData.gallery.length + 1, imageUrl: clean, rawImageUrl: raw, videoCover: !!img.closest('[class*="video" i]') });
+            });
+            root.querySelectorAll('video').forEach(v => {
+                const u = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
+                if (u && !productData.galleryVideo.urls.includes(u)) productData.galleryVideo.urls.push(u);
+            });
+            if (productData.galleryVideo.urls.length > 0 || root.querySelector('video, [class*="video" i]')) {
+                productData.galleryVideo.has = true;
+            }
+        }
+
+        if (!stopRequested) {
+            updateStatus('กำลังสแกนรูปในรายละเอียดสินค้า...');
+            let detail = document.querySelector('#module_product_detail');
+            for (let i = 1; i <= 4 && !detail; i++) {
+                window.scrollTo(0, (document.body.scrollHeight / 5) * i);
+                await wait(400);
+                detail = document.querySelector('#module_product_detail');
+            }
+            if (detail) {
+                detail.scrollIntoView({ block: 'start' });
+                await wait(900);
+                const seen = new Set();
+                detail.querySelectorAll('img').forEach(img => {
+                    const raw = getImgSrc(img);
+                    if (!raw || !isProductImageUrl(raw, 120)) return;
+                    const clean = normalizeImageUrl(raw);
+                    if (seen.has(clean)) return;
+                    seen.add(clean);
+                    productData.descImages.push({ index: productData.descImages.length + 1, imageUrl: clean, rawImageUrl: raw });
+                });
+            }
+            window.scrollTo(0, 0);
+            await wait(200);
+        }
+
+        scanState.imagesDone = true;
+        renderProductImages();
+    }
+
+    function extractReviewMedia(item) {
+        const skipSel = '.seller-reply-wrapper, .seller-reply-wrapper-v2, .item-reply, .item-top, .item-middle, .avatar, [class*="avatar" i]';
+        const images = [];
+        const videoCovers = [];
+        const seen = new Set();
+        let hasVideo = false;
+
+        // โครงปัจจุบันของ Lazada: รูปรีวิวเป็น background-image ของ .img-item ใน .img-wrapper
+        // ถ้ามี .video-icon อยู่ใน .img-wrapper เดียวกัน แปลว่าเป็นภาพปกของคลิป
+        item.querySelectorAll('.img-wrapper').forEach(wr => {
+            if (wr.closest(skipSel)) return;
+            const isVideo = !!wr.querySelector('.video-icon, [class*="video" i]');
+            if (isVideo) hasVideo = true;
+            const imgEl = wr.querySelector('.img-item, img');
+            let raw = '';
+            if (imgEl) raw = imgEl.tagName === 'IMG' ? getImgSrc(imgEl) : getBgImageUrl(imgEl);
+            if (!raw || !isProductImageUrl(raw, 100)) return;
+            const clean = normalizeImageUrl(raw);
+            if (seen.has(clean)) return;
+            seen.add(clean);
+            (isVideo ? videoCovers : images).push({ imageUrl: clean, rawImageUrl: raw });
+        });
+
+        // โครงแบบเดิม: <img> ธรรมดาในรีวิว
+        item.querySelectorAll('img').forEach(img => {
+            if (img.closest(skipSel) || img.closest('.img-wrapper')) return;
+            const raw = getImgSrc(img);
+            if (!raw || !isProductImageUrl(raw, 100)) return;
+            const clean = normalizeImageUrl(raw);
+            if (seen.has(clean)) return;
+            seen.add(clean);
+            images.push({ imageUrl: clean, rawImageUrl: raw });
+        });
+
+        const videoUrls = [];
+        item.querySelectorAll('video').forEach(v => {
+            if (v.closest(skipSel)) return;
+            const u = v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '');
+            if (u && !videoUrls.includes(u)) videoUrls.push(u);
+        });
+        if (videoUrls.length > 0) hasVideo = true;
+        if (!hasVideo) {
+            hasVideo = Array.from(item.querySelectorAll('[class*="video" i]')).some(el => !el.closest(skipSel));
+        }
+
+        let extra = 0;
+        item.querySelectorAll('*').forEach(el => {
+            if (el.children.length === 0 && !el.closest(skipSel)) {
+                const t = (el.textContent || '').trim();
+                if (/^\+\d+$/.test(t)) extra = Math.max(extra, parseInt(t.slice(1), 10));
+            }
+        });
+
+        return { images, videoCovers, videoUrls, hasVideo, extra };
+    }
+
     function getCurrentMainImageRaw() {
-        const mainImg = document.querySelector('.pdp-mod-common-image.gallery-preview-panel__image, .gallery-preview-panel img');
+        const mainImg = document.querySelector('.gallery-preview-panel-v2__image, .gallery-preview-panel__image, .gallery-preview-panel-v2 img, .gallery-preview-panel img');
         if (!mainImg || !mainImg.src) return '';
         let src = mainImg.src.trim();
         if (src.startsWith('//')) src = 'https:' + src;
@@ -621,11 +823,32 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
                 skuFull = skuEl.innerText.replace(/\s+/g, ' ').trim();
             }
 
-            const replyEl = item.querySelector('.seller-reply-wrapper, .item-reply');
+            // โครงปัจจุบัน: ตัวเลือกที่ผู้ซื้อเลือกอยู่ใน .skuInfo-item (label + value)
+            let skuFromInfo = false;
+            const skuInfoItems = item.querySelectorAll('.skuInfo-item');
+            if (skuInfoItems.length > 0) {
+                const labels = [];
+                const values = [];
+                skuInfoItems.forEach(si => {
+                    const lab = (si.querySelector('.skuInfo-label')?.textContent || '').replace(/[\s\u00a0]+/g, ' ').trim();
+                    const val = (si.querySelector('.skuInfo-value')?.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (val) {
+                        values.push(val);
+                        labels.push(lab ? `${lab} ${val}` : val);
+                    }
+                });
+                if (values.length > 0) {
+                    skuFull = labels.join(' ');
+                    skuValue = values.join(' / ');
+                    skuFromInfo = true;
+                }
+            }
+
+            const replyEl = item.querySelector('.seller-reply-wrapper, .seller-reply-wrapper-v2, .item-reply');
             if (replyEl) {
                 const replyClone = replyEl.cloneNode(true);
-                replyClone.querySelectorAll('.seller-reply-title, .time').forEach(el => el.remove());
-                cleanReply = replyClone.innerText.replace(/^Seller Response\s*/i, '').replace(/\b\d{4}-\d{2}-\d{2}\b/g, '').replace(/\s+/g, ' ').trim();
+                replyClone.querySelectorAll('.seller-reply-title, .seller-reply-info, .item-content-like, .time').forEach(el => el.remove());
+                cleanReply = replyClone.innerText.replace(/^Seller Response\s*/i, '').replace(/Helpful\(\d+\)/gi, '').replace(/\b\d{4}-\d{2}-\d{2}\b/g, '').replace(/\s+/g, ' ').trim();
             }
 
             if (!cleanReview && !skuFull) {
@@ -658,18 +881,23 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
                 });
 
                 cleanReview = reviewLines.join(' ').replace(/\s+/g, ' ').trim();
-            } else if (skuFull) {
+            } else if (skuFull && !skuFromInfo) {
                 const m = skuFull.match(/^(?:สี|โทนสี|Color\s*Family|Size|ขนาด|ตัวเลือก)\s*:\s*(.+)$/i);
                 skuValue = m ? m[1].trim() : skuFull;
             }
 
-            if (skuEl && contentEl && skuFull.includes(cleanReview) && cleanReview.length > 0) {
+            if (skuEl && !skuFromInfo && contentEl && skuFull.includes(cleanReview) && cleanReview.length > 0) {
                 skuFull = skuFull.replace(cleanReview, '').trim();
                 const m = skuFull.match(/^(?:สี|โทนสี|Color\s*Family|Size|ขนาด|ตัวเลือก)\s*:\s*(.+)$/i);
                 skuValue = m ? m[1].trim() : skuFull;
             }
 
             cleanReview = cleanReview.replace(/^\+\d+$/, '').trim();
+
+            const media = extractReviewMedia(item);
+            if (media.hasVideo && !reviewDebugSamples.video) reviewDebugSamples.video = compactHTML(item, 4500);
+            if (media.images.length > 0 && !reviewDebugSamples.image) reviewDebugSamples.image = compactHTML(item, 4500);
+            if (media.extra > 0 && !reviewDebugSamples.extra) reviewDebugSamples.extra = compactHTML(item, 4500);
 
             const hasText = cleanReview.length > 0;
             const displayReview = hasText ? cleanReview : '(ไม่มีข้อความรีวิว)';
@@ -683,7 +911,12 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
                     skuFull: skuFull,
                     skuValue: skuValue,
                     hasText: hasText,
-                    content: finalContent
+                    content: finalContent,
+                    images: media.images,
+                    videoCovers: media.videoCovers,
+                    videoUrls: media.videoUrls,
+                    hasVideo: media.hasVideo,
+                    extraMedia: media.extra
                 });
                 added++;
             }
@@ -732,6 +965,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         }
 
         let pageCount = 1;
+        let incomplete = false;
         const maxPagesLimit = 100;
 
         while (pageCount <= maxPagesLimit && !stopRequested) {
@@ -754,20 +988,114 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
             nextBtn.click();
             pageCount++;
 
-            for (let wait = 0; wait < 10; wait++) {
+            let changed = false;
+            for (let w = 0; w < 10; w++) {
                 await new Promise(r => setTimeout(r, 300));
                 const firstItemAfter = mainBox.querySelector('.item')?.innerText || '';
                 if (firstItemAfter && firstItemAfter !== firstItemBefore) {
+                    changed = true;
                     break;
                 }
             }
 
-            await new Promise(r => setTimeout(r, 800));
+            if (!changed && !stopRequested) {
+                // หน้ารีวิวไม่เปลี่ยน อาจมีหน้ายืนยันตัวตน (captcha) บังอยู่ ให้รอผู้ใช้แก้แล้วลองต่อ
+                updateStatus('หน้ารีวิวไม่เปลี่ยน อาจมีหน้ายืนยันตัวตน (captcha) ให้แก้บนหน้าเว็บ สคริปต์จะรอและลองต่อเอง กด Stop เพื่อยกเลิก');
+                for (let t = 0; t < STUCK_RETRY_STEPS && !stopRequested && !changed; t++) {
+                    await wait(STUCK_STEP_MS);
+                    const cur = mainBox.querySelector('.item')?.innerText || '';
+                    if (cur && cur !== firstItemBefore) {
+                        changed = true;
+                        break;
+                    }
+                    if (t % 5 === 4) {
+                        const nl = mainBox.querySelector('li.iweb-pagination-next');
+                        const nb = nl ? nl.querySelector('button') : null;
+                        if (nl && !nl.classList.contains('iweb-pagination-disabled') && nb && !nb.disabled) nb.click();
+                    }
+                }
+                if (!changed) {
+                    if (!stopRequested) {
+                        scanNotice = `หยุดสแกนรีวิวเพราะหน้ารีวิวไม่เปลี่ยน (ได้ ${productData.reviews.size} รีวิวแล้ว) ถ้ามี captcha ให้แก้ก่อน แล้วกด Scan Reviews Only ใหม่`;
+                        incomplete = true;
+                    }
+                    break;
+                }
+            }
+
+            // หน่วงแบบสุ่มให้ไม่เป็นจังหวะเดิมซ้ำๆ และพักยาวขึ้นทุก 10 หน้า
+            await humanDelay(1200, 2600);
+            if (pageCount % 10 === 0) await humanDelay(3000, 5000);
         }
 
-        if (!stopRequested && productData.reviews.size > 0) {
+        if (!stopRequested && !incomplete && productData.reviews.size > 0) {
             scanState.reviewsDone = true;
         }
+    }
+
+    function makeImageRow(label, imageUrl, rawImageUrl, fileName) {
+        const li = document.createElement('li');
+        const span = document.createElement('span');
+        span.textContent = label + ' ';
+        li.appendChild(span);
+        li.appendChild(makeButton(null, `Copy Image (${label})`, () => copyImageToClipboard(imageUrl, rawImageUrl, label), 'a11y-small'));
+        li.appendChild(document.createTextNode(' '));
+        li.appendChild(makeButton(null, `Download (${label})`, () => downloadImageFile(imageUrl, rawImageUrl, fileName), 'a11y-small'));
+        return li;
+    }
+
+    function renderProductImages() {
+        const box = document.getElementById('a11y-image-content');
+        if (!box) return;
+        box.innerHTML = '';
+
+        const total = productData.gallery.length + productData.descImages.length;
+        const heading = document.getElementById('a11y-image-heading');
+        if (heading) {
+            heading.textContent = total > 0
+                ? `รูปภาพสินค้า (แกลเลอรี ${productData.gallery.length} รูป, รายละเอียดสินค้า ${productData.descImages.length} รูป)`
+                : 'รูปภาพสินค้า';
+        }
+        updateSectionVisibility();
+
+        const addGroup = (title, items, labelPrefix, filePrefix, extraNode) => {
+            const h4 = document.createElement('h4');
+            h4.textContent = title;
+            h4.style.cssText = 'margin: 14px 0 6px; font-size: 16px;';
+            box.appendChild(h4);
+            const ul = document.createElement('ul');
+            if (extraNode) ul.appendChild(extraNode);
+            if (items.length === 0 && !extraNode) {
+                const li = document.createElement('li');
+                li.textContent = 'ไม่พบรูปในส่วนนี้';
+                ul.appendChild(li);
+            }
+            items.forEach(it => {
+                ul.appendChild(makeImageRow(`${it.videoCover ? 'ภาพปกวิดีโอสินค้า' : labelPrefix} ${it.index}`, it.imageUrl, it.rawImageUrl, `${filePrefix}_${String(it.index).padStart(2, '0')}.jpg`));
+            });
+            box.appendChild(ul);
+        };
+
+        let videoNode = null;
+        if (productData.galleryVideo.has) {
+            videoNode = document.createElement('li');
+            if (productData.galleryVideo.urls.length > 0) {
+                productData.galleryVideo.urls.forEach((u, i) => {
+                    const a = document.createElement('a');
+                    a.href = u;
+                    a.target = '_blank';
+                    a.rel = 'noopener';
+                    a.textContent = `เปิดวิดีโอสินค้า ${i + 1}`;
+                    videoNode.appendChild(a);
+                    videoNode.appendChild(document.createTextNode(' '));
+                });
+            } else {
+                videoNode.textContent = 'มีวิดีโอสินค้าในแกลเลอรี (ไม่พบลิงก์ตรง ดูได้ที่แกลเลอรีบนหน้าเว็บ)';
+            }
+        }
+
+        addGroup(`รูปแกลเลอรีสินค้า (${productData.gallery.length} รูป)`, productData.gallery, 'รูปแกลเลอรี', 'gallery', videoNode);
+        addGroup(`รูปในรายละเอียดสินค้า (${productData.descImages.length} รูป)`, productData.descImages, 'รูปรายละเอียด', 'detail');
     }
 
     function renderSkus() {
@@ -881,18 +1209,21 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         const starVal = document.getElementById('a11y-star-filter')?.value || 'all';
         const skuVal = document.getElementById('a11y-sku-filter')?.value || 'all';
         const hideEmpty = document.getElementById('a11y-hide-empty')?.checked ?? false;
+        const mediaOnly = document.getElementById('a11y-media-only')?.checked ?? false;
 
         const arr = [];
         productData.reviews.forEach(rev => {
             if (starVal !== 'all' && String(rev.rating) !== starVal) return;
             if (skuVal !== 'all' && rev.skuValue !== skuVal) return;
-            if (hideEmpty && !rev.hasText) return;
+            const hasMedia = rev.images.length > 0 || rev.hasVideo;
+            if (hideEmpty && !rev.hasText && !hasMedia) return;
+            if (mediaOnly && !hasMedia) return;
             arr.push(rev);
         });
         return arr;
     }
 
-    function formatReviewLine(rev) {
+    function formatReviewLine(rev, withUrls) {
         const starVal = document.getElementById('a11y-star-filter')?.value || 'all';
         const skuVal = document.getElementById('a11y-sku-filter')?.value || 'all';
 
@@ -900,6 +1231,13 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         if (starVal === 'all') parts.push(`[${rev.rating} ดาว]`);
         if (skuVal === 'all' && rev.skuFull) parts.push(rev.skuFull);
         parts.push(rev.content);
+        if (rev.images.length > 0) parts.push(`[มีรูป ${rev.images.length} รูป]`);
+        if (rev.hasVideo) parts.push('[มีคลิป]');
+        if (withUrls) {
+            if (rev.images.length > 0) parts.push('รูป: ' + rev.images.map(im => im.imageUrl).join(', '));
+            if ((rev.videoCovers || []).length > 0) parts.push('ภาพปกคลิป: ' + rev.videoCovers.map(im => im.imageUrl).join(', '));
+            if (rev.videoUrls.length > 0) parts.push('คลิป: ' + rev.videoUrls.join(', '));
+        }
         return parts.join(' | ');
     }
 
@@ -924,10 +1262,53 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
             return;
         }
 
-        filtered.forEach(rev => {
+        filtered.forEach((rev, i) => {
             const li = document.createElement('li');
             li.style.marginBottom = '12px';
-            li.textContent = formatReviewLine(rev);
+            const textSpan = document.createElement('span');
+            textSpan.textContent = formatReviewLine(rev);
+            li.appendChild(textSpan);
+
+            if (rev.images.length > 0 || rev.hasVideo || rev.extraMedia > 0) {
+                const mediaDiv = document.createElement('div');
+                mediaDiv.style.marginTop = '6px';
+                const tag = `รีวิวลำดับ ${i + 1}`;
+                rev.images.forEach((im, k) => {
+                    const label = `รูปที่ ${k + 1} ของ${tag}`;
+                    mediaDiv.appendChild(makeButton(null, `Copy ${label}`, () => copyImageToClipboard(im.imageUrl, im.rawImageUrl, label), 'a11y-small'));
+                    mediaDiv.appendChild(document.createTextNode(' '));
+                    mediaDiv.appendChild(makeButton(null, `Download ${label}`, () => downloadImageFile(im.imageUrl, im.rawImageUrl, `review_${String(i + 1).padStart(3, '0')}_${k + 1}.jpg`), 'a11y-small'));
+                    mediaDiv.appendChild(document.createTextNode(' '));
+                });
+                (rev.videoCovers || []).forEach((im, k) => {
+                    const label = `ภาพปกคลิปที่ ${k + 1} ของ${tag}`;
+                    mediaDiv.appendChild(makeButton(null, `Copy ${label}`, () => copyImageToClipboard(im.imageUrl, im.rawImageUrl, label), 'a11y-small'));
+                    mediaDiv.appendChild(document.createTextNode(' '));
+                    mediaDiv.appendChild(makeButton(null, `Download ${label}`, () => downloadImageFile(im.imageUrl, im.rawImageUrl, `review_${String(i + 1).padStart(3, '0')}_video_cover_${k + 1}.jpg`), 'a11y-small'));
+                    mediaDiv.appendChild(document.createTextNode(' '));
+                });
+                if (rev.videoUrls.length > 0) {
+                    rev.videoUrls.forEach((u, k) => {
+                        const a = document.createElement('a');
+                        a.href = u;
+                        a.target = '_blank';
+                        a.rel = 'noopener';
+                        a.textContent = `เปิดคลิปที่ ${k + 1} ของ${tag}`;
+                        mediaDiv.appendChild(a);
+                        mediaDiv.appendChild(document.createTextNode(' '));
+                    });
+                } else if (rev.hasVideo) {
+                    const note = document.createElement('span');
+                    note.textContent = `${tag} มีคลิปวิดีโอ (ลิงก์คลิปไม่อยู่ในหน้าเว็บจนกว่าจะกดเล่น มีเฉพาะภาพปกให้คัดลอก) `;
+                    mediaDiv.appendChild(note);
+                }
+                if (rev.extraMedia > 0) {
+                    const more = document.createElement('span');
+                    more.textContent = `(มีไฟล์เพิ่มอีก ${rev.extraMedia} ไฟล์ที่ไม่แสดงบนหน้ารีวิว)`;
+                    mediaDiv.appendChild(more);
+                }
+                li.appendChild(mediaDiv);
+            }
             listEl.appendChild(li);
         });
     }
@@ -938,7 +1319,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
             updateStatus('ไม่มีรายการให้คัดลอก');
             return;
         }
-        const lines = filtered.map(rev => formatReviewLine(rev));
+        const lines = filtered.map(rev => formatReviewLine(rev, true));
         navigator.clipboard.writeText(lines.join('\n')).then(() => {
             updateStatus(`คัดลอกแล้ว ${filtered.length} รายการ`);
         });
@@ -982,18 +1363,32 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         }
         lines.push('');
 
-        lines.push(`## 3. รายละเอียดสินค้าแบบข้อความ`);
+        lines.push(`## 3. รูปภาพสินค้า`);
+        if (productData.gallery.length + productData.descImages.length > 0 || productData.galleryVideo.has) {
+            lines.push(`แกลเลอรีสินค้า ${productData.gallery.length} รูป${productData.galleryVideo.has ? ' (มีวิดีโอสินค้า)' : ''} | รูปในรายละเอียดสินค้า ${productData.descImages.length} รูป`);
+        } else {
+            lines.push('(ยังไม่ได้สแกนรูปภาพสินค้า)');
+        }
+        lines.push('');
+
+        lines.push(`## 4. รายละเอียดสินค้าแบบข้อความ`);
         lines.push(productData.description || '(ไม่มีข้อมูล)');
         lines.push('');
 
         const textReviews = Array.from(productData.reviews.values()).filter(r => r.hasText);
         textReviews.sort((a, b) => a.rating - b.rating);
 
-        lines.push(`## 4. รีวิวจากผู้ซื้อที่มีข้อความ (${textReviews.length} รายการ จากทั้งหมด ${productData.reviews.size} รีวิว)`);
+        const allReviews = Array.from(productData.reviews.values());
+        const withPhotos = allReviews.filter(r => r.images.length > 0).length;
+        const withVideos = allReviews.filter(r => r.hasVideo).length;
+
+        lines.push(`## 5. รีวิวจากผู้ซื้อที่มีข้อความ (${textReviews.length} รายการ จากทั้งหมด ${productData.reviews.size} รีวิว | รีวิวที่มีรูป ${withPhotos} | รีวิวที่มีคลิป ${withVideos})`);
         textReviews.forEach(rev => {
             const parts = [`[${rev.rating} ดาว]`];
             if (rev.skuFull) parts.push(rev.skuFull);
             parts.push(rev.content);
+            if (rev.images.length > 0) parts.push(`[มีรูป ${rev.images.length} รูป]`);
+            if (rev.hasVideo) parts.push('[มีคลิป]');
             lines.push(parts.join(' | '));
         });
 
@@ -1011,19 +1406,45 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
             { name: 'SELLER_INFO', el: document.querySelector('#module_seller_info, .seller-container-v2') },
             { name: 'DELIVERY_INFO', el: document.querySelector('#module_seller_delivery, [data-spm*="delivery"]') },
             { name: 'WARRANTY_INFO', el: document.querySelector('#module_seller_warranty, [data-spm*="warranty"]') },
-            { name: 'REVIEW_SAMPLE', el: document.querySelector('#module_product_review .item') }
+            { name: 'REVIEW_SAMPLE', el: document.querySelector('#module_product_review .item'), compact: true }
         ];
 
         const out = [`=== LAZADA DOM DEBUG (${new Date().toISOString()}) ===`, `URL: ${window.location.href}\n`];
         debugSections.forEach(sec => {
             out.push(`--- ${sec.name} ---`);
             if (sec.el) {
-                out.push(sec.el.outerHTML.slice(0, 3500));
+                out.push(sec.compact ? compactHTML(sec.el, 3500) : sec.el.outerHTML.slice(0, 3500));
             } else {
                 out.push('NOT FOUND');
             }
             out.push('');
         });
+
+        const galleryRoot = findGalleryRoot();
+        out.push(`--- GALLERY_ROOT (${galleryRoot ? 'found' : 'NOT FOUND'}) ---`);
+        if (galleryRoot) out.push(galleryRoot.outerHTML.slice(0, 3500));
+        out.push('');
+        out.push('--- DESCRIPTION_IMAGE_SAMPLE ---');
+        const detailEl = document.querySelector('#module_product_detail');
+        if (detailEl) {
+            Array.from(detailEl.querySelectorAll('img')).slice(0, 4).forEach(im => out.push(im.outerHTML.slice(0, 500)));
+        } else {
+            out.push('NOT FOUND');
+        }
+        out.push('');
+        const allRev = Array.from(productData.reviews.values());
+        out.push(`--- REVIEW_MEDIA_STATS (สแกนแล้ว ${allRev.length} รีวิว) ---`);
+        out.push(`มีรูป ${allRev.filter(r => r.images.length > 0).length} | มีคลิป ${allRev.filter(r => r.hasVideo).length} | มีภาพปกคลิป ${allRev.filter(r => (r.videoCovers || []).length > 0).length} | มีลิงก์คลิปตรง ${allRev.filter(r => r.videoUrls.length > 0).length} | มีป้าย +N ${allRev.filter(r => r.extraMedia > 0).length}`);
+        out.push('');
+        out.push('--- REVIEW_MEDIA_SAMPLE_VIDEO (จากการสแกน) ---');
+        out.push(reviewDebugSamples.video || 'NOT FOUND');
+        out.push('');
+        out.push('--- REVIEW_MEDIA_SAMPLE_IMAGE (จากการสแกน) ---');
+        out.push(reviewDebugSamples.image || 'NOT FOUND');
+        out.push('');
+        out.push('--- REVIEW_MEDIA_SAMPLE_EXTRA_COUNT (+N) ---');
+        out.push(reviewDebugSamples.extra || 'NOT FOUND');
+        out.push('');
 
         const footerTargets = findFooterTargets();
         out.push(`--- FOOTER_TARGETS (${footerTargets.length}) ---`);
@@ -1045,13 +1466,19 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         if (isScanning) return;
         isScanning = true;
         stopRequested = false;
+        scanNotice = '';
         setButtonsDisabled(true);
 
         if (forceRescan) {
             scanState.skusDone = false;
             scanState.reviewsDone = false;
+            scanState.imagesDone = false;
             productData.skus = [];
+            productData.gallery = [];
+            productData.galleryVideo = { has: false, urls: [] };
+            productData.descImages = [];
             productData.reviews.clear();
+            renderProductImages();
             renderSkus();
             updateReviewSkuDropdown();
             renderReviews();
@@ -1063,7 +1490,16 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
             extractBasicInfo();
         }
 
-        if (mode === 'all' || mode === 'sku') {
+        if (!stopRequested && (mode === 'all' || mode === 'sku')) {
+            if (scanState.imagesDone && !forceRescan) {
+                updateStatus('ข้ามการสแกนรูปภาพสินค้า (มีข้อมูลแล้ว)');
+                await wait(300);
+            } else {
+                await scanProductImages();
+            }
+        }
+
+        if (!stopRequested && (mode === 'all' || mode === 'sku')) {
             if (scanState.skusDone && productData.skus.length > 0 && !forceRescan) {
                 updateStatus('ข้ามการสแกนตัวเลือกสินค้า (มีข้อมูลครบแล้ว)');
                 await new Promise(r => setTimeout(r, 300));
@@ -1098,7 +1534,7 @@ html[data-a11y-hide-footer] .a11y-footer-target { display: none !important; }
         setButtonsDisabled(false);
         applyFooterVisibility();
 
-        updateStatus(stopRequested ? 'หยุดการทำงาน' : '100%');
+        updateStatus(stopRequested ? 'หยุดการทำงาน' : (scanNotice || '100%'));
         document.getElementById('a11y-v3-heading').focus();
     }
 
